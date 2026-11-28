@@ -1,6 +1,5 @@
 #include "ge_renderer.hpp"
 
-#include <immintrin.h>
 #include "lcs_perf_log.hpp"
 #include "ge_gpu_backend.hpp"
 #include "lcs_fps_overlay.hpp"
