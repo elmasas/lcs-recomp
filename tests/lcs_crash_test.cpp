@@ -1,6 +1,7 @@
 #include "lcs_crash.hpp"
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -12,7 +13,8 @@
 namespace {
 
 __attribute__((noinline)) void crash_at_known_line() {
-    volatile int *pointer = nullptr;
+    static volatile std::uintptr_t address = 0;
+    auto *pointer = reinterpret_cast<volatile int *>(address);
     *pointer = 1;
 }
 
@@ -119,7 +121,11 @@ int main() {
 
     const std::string traced = child_output(traced_child);
     require_contains(traced, "throw");
+#if defined(__APPLE__)
+    require_contains(traced, "std::runtime_error");
+#else
     require_contains(traced, "crash-test-traced");
+#endif
     require_contains(traced, "throw_caught");
     require_contains(traced, "exit=0");
 #if defined(LCS_HAVE_LIBDW)

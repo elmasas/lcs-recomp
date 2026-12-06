@@ -1501,14 +1501,14 @@ bool create_window_surface(VulkanState &s, std::string &error) {
     return true;
 }
 
-bool device_has_swapchain(VkPhysicalDevice device) {
+bool device_has_extension(VkPhysicalDevice device, const char *name) {
     std::uint32_t count = 0u;
     vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> extensions(count);
     if (count > 0u)
         vkEnumerateDeviceExtensionProperties(device, nullptr, &count, extensions.data());
     for (const VkExtensionProperties &extension : extensions) {
-        if (std::strcmp(extension.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) return true;
+        if (std::strcmp(extension.extensionName, name) == 0) return true;
     }
     return false;
 }
@@ -2880,6 +2880,14 @@ bool create_backend(VulkanState &s, std::string &error) {
             std::cerr << "[vulkan] SDL_Vulkan_GetInstanceExtensions failed: " << SDL_GetError()
                       << "; using the CPU readback\n";
     }
+#if defined(__APPLE__)
+    if (std::none_of(instance_extensions.begin(), instance_extensions.end(), [](const char *name) {
+            return std::strcmp(name, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+        })) {
+        instance_extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    }
+    instance_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
     VkDebugUtilsMessengerCreateInfoEXT messenger_info{};
     messenger_info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
     messenger_info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
@@ -2942,8 +2950,8 @@ bool create_backend(VulkanState &s, std::string &error) {
         s.sampler_anisotropy = true;
         s.max_sampler_anisotropy = std::max(1.0f, device_properties.limits.maxSamplerAnisotropy);
     }
-    s.swapchain_extension = s.surface != VK_NULL_HANDLE && device_has_swapchain(s.physical);
-    const char *swapchain_extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    s.swapchain_extension = s.surface != VK_NULL_HANDLE &&
+        device_has_extension(s.physical, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (s.surface != VK_NULL_HANDLE && !s.swapchain_extension) {
         std::cerr << "[vulkan] device has no swapchain extension; using the CPU readback\n";
         destroy_surface(s);
@@ -2971,10 +2979,13 @@ bool create_backend(VulkanState &s, std::string &error) {
     device_info.queueCreateInfoCount = 1u;
     device_info.pQueueCreateInfos = &queue_info;
     device_info.pEnabledFeatures = timeline_supported ? nullptr : &enabled_features;
-    if (s.swapchain_extension) {
-        device_info.enabledExtensionCount = 1u;
-        device_info.ppEnabledExtensionNames = &swapchain_extension;
-    }
+    std::array<const char *, 2> device_extensions{};
+    if (s.swapchain_extension)
+        device_extensions[device_info.enabledExtensionCount++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    constexpr const char *portability_subset = "VK_KHR_portability_subset";
+    if (device_has_extension(s.physical, portability_subset))
+        device_extensions[device_info.enabledExtensionCount++] = portability_subset;
+    device_info.ppEnabledExtensionNames = device_extensions.data();
     if (vkCreateDevice(s.physical, &device_info, nullptr, &s.device) != VK_SUCCESS) {
         error = "vkCreateDevice failed";
         return false;

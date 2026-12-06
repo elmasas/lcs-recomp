@@ -1,7 +1,7 @@
 // Crash reporter (see lcs_crash.hpp). Every line it prints starts with "[lcs-crash]", so a player's log can be
 // searched for it. Windows unwinds with the OS unwinder and names frames through DbgHelp. Linux and the BSDs unwind
 // with backtrace(), name frames from the executable's symbol table, and, on Linux, read DWARF through libdw when
-// it is linked.
+// it is linked. macOS uses backtrace() and dladdr() for Mach-O symbols.
 
 #include "lcs_crash.hpp"
 
@@ -14,10 +14,16 @@
 #include <cxxabi.h>
 #include <dlfcn.h>
 #include <execinfo.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#if defined(__aarch64__)
+#include <mach/arm/thread_status.h>
+#endif
+#else
 #include <fcntl.h>
 #include <link.h>
 #include <sys/types.h>
-#include <unistd.h>
 #if defined(__linux__)
 #include <elf.h>
 #elif defined(__FreeBSD__) || defined(__DragonFly__)
@@ -31,6 +37,7 @@
 #endif
 #if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
 #include <sys/sysctl.h>
+#endif
 #endif
 #if defined(__linux__) && defined(LCS_HAVE_LIBDW)
 #include <elfutils/libdwfl.h>
@@ -52,7 +59,7 @@
 #include <typeinfo>
 #include <vector>
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__APPLE__)
 // The main executable is reported first. dlpi_addr is the ELF load bias on Linux and the BSDs.
 extern "C" __attribute__((visibility("hidden"))) int lcs_crash_load_bias(struct dl_phdr_info *info, std::size_t,
                                                                        void *data) {
@@ -470,6 +477,9 @@ void on_invalid_parameter(const wchar_t *expression, const wchar_t *function, co
 
 #if !defined(_WIN32)
 
+constexpr unsigned kEnrichSeconds = 5;
+
+#if !defined(__APPLE__)
 struct FuncSym {
     std::uint64_t value = 0;
     std::uint64_t size = 0;
@@ -481,7 +491,6 @@ std::vector<char> g_strtab;
 std::uint64_t g_load_bias = 0;
 std::uint64_t g_exe_low = 0;
 std::uint64_t g_exe_high = 0;
-constexpr unsigned kEnrichSeconds = 5;
 
 bool executable_path(char *out, std::size_t capacity) noexcept {
     if (capacity == 0) return false;
@@ -622,6 +631,8 @@ const FuncSym *find_func(std::uint64_t vma) noexcept {
     return &*found;
 }
 
+#endif  // !defined(__APPLE__)
+
 struct ShownFrame {
     std::uintptr_t pc = 0;
     const char *raw_name = nullptr;
@@ -754,16 +765,18 @@ void enrich_frames() noexcept {
 
 thread_local int t_stack_depth = 0;
 
-void print_posix_stack() noexcept {
+void print_posix_stack(std::uintptr_t fault_pc = 0) noexcept {
     if (t_stack_depth > 0) return;
     ++t_stack_depth;
     void *raw[kFatalFrames];
     const int captured = ::backtrace(raw, kFatalFrames);
     ShownFrame frames[kFatalFrames];
     int count = 0;
+    if (fault_pc != 0) frames[count++].pc = fault_pc;
     for (int i = 0; i < captured && count < kFatalFrames; ++i) {
         ShownFrame &frame = frames[count];
         frame.pc = reinterpret_cast<std::uintptr_t>(raw[i]);
+#if !defined(__APPLE__)
         const auto pc = static_cast<std::uint64_t>(frame.pc);
         if (pc >= g_exe_low && pc < g_exe_high) {
             const std::uint64_t vma = pc - g_load_bias;
@@ -772,6 +785,7 @@ void print_posix_stack() noexcept {
                 frame.offset = static_cast<unsigned>(vma - func->value);
             }
         }
+#endif
         ++count;
     }
     g_shown = frames;
@@ -787,7 +801,7 @@ void print_posix_stack() noexcept {
     struct sigaction previous {};
     struct sigaction alarm_action {};
     alarm_action.sa_handler = on_enrich_alarm;
-    ::sigemptyset(&alarm_action.sa_mask);
+    sigemptyset(&alarm_action.sa_mask);
     ::sigaction(SIGALRM, &alarm_action, &previous);
     ::alarm(kEnrichSeconds);
     enrich_frames();
@@ -827,17 +841,31 @@ const char *signal_reason(int sig, const siginfo_t *info) noexcept {
     return "signal";
 }
 
-void on_posix_signal(int sig, siginfo_t *info, void *) {
+void on_posix_signal(int sig, siginfo_t *info, [[maybe_unused]] void *context) {
     if (!enter_fatal("signal")) end_process(kExitCode);
     t_in_signal = true;
     say("======== crash: %s ========", signal_reason(sig, info));
     // si_addr is the faulting address for these signals, and 0 is a real address (a null dereference).
     if (info != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE))
         say("faulting address 0x%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(info->si_addr)));
-    print_posix_stack();
+    std::uintptr_t fault_pc = 0;
+#if defined(__APPLE__)
+    // Darwin's backtrace() may skip the interrupted instruction when crossing the signal trampoline.
+    const auto *signal_context = static_cast<const ucontext_t *>(context);
+    if (signal_context != nullptr && signal_context->uc_mcontext != nullptr) {
+        const auto &registers = signal_context->uc_mcontext->__ss;
+#if defined(__aarch64__)
+        fault_pc = arm_thread_state64_get_pc(registers);
+#elif defined(__x86_64__)
+        fault_pc = registers.__rip;
+#endif
+    }
+#endif
+    print_posix_stack(fault_pc);
     finish_fatal(kExitCode);
 }
 
+#if !defined(__APPLE__)
 // Public non-virtual base offset of std::exception, or -1. Walking the Itanium type_info avoids dynamic_cast on
 // the thrown object: a non-polymorphic throw has no vptr, and reading one would be undefined.
 bool exception_base_offset(const abi::__class_type_info *type, std::ptrdiff_t offset, std::ptrdiff_t &found,
@@ -873,7 +901,9 @@ const char *exception_message(void *thrown, const std::type_info *type) noexcept
     }
 }
 
-void log_cxx_throw(void *thrown, const std::type_info *type) noexcept {
+#endif  // !defined(__APPLE__)
+
+void log_cxx_throw([[maybe_unused]] void *thrown, const std::type_info *type) noexcept {
     if (!g_trace_throws.load(std::memory_order_relaxed) || t_in_first_chance || t_fatal_depth > 0) return;
     const unsigned number = g_first_chance_reports.fetch_add(1, std::memory_order_relaxed) + 1;
     if (number > kFirstChanceThrowCap) return;
@@ -883,9 +913,14 @@ void log_cxx_throw(void *thrown, const std::type_info *type) noexcept {
         int status = 0;
         char *demangled = abi::__cxa_demangle(type->name(), nullptr, nullptr, &status);
         const char *name = status == 0 && demangled != nullptr ? demangled : type->name();
+#if defined(__APPLE__)
+        // libc++abi does not expose the RTTI hierarchy used to inspect the object safely.
+        say("throw %s", name);
+#else
         const char *message = exception_message(thrown, type);
         if (message != nullptr && message[0] != '\0') say("throw %s: %s", name, message);
         else say("throw %s", name);
+#endif
         std::free(demangled);
     }
     print_posix_stack();
@@ -906,7 +941,7 @@ void install_posix_signals() noexcept {
 
     struct sigaction action {};
     action.sa_sigaction = on_posix_signal;
-    ::sigemptyset(&action.sa_mask);
+    sigemptyset(&action.sa_mask);
     // SA_NODEFER: a fault inside the report re-enters this handler, which then exits. The lines already written stay.
     // SA_ONSTACK: a stack overflow still has this buffer to report from. It is per thread; this installs it for the
     // thread that calls install_crash_handlers.
@@ -914,7 +949,9 @@ void install_posix_signals() noexcept {
     const int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
     for (int sig : signals) ::sigaction(sig, &action, nullptr);
 
+#if !defined(__APPLE__)
     load_function_symbols();
+#endif
 #if defined(__linux__) && defined(LCS_HAVE_LIBDW)
     init_dwfl();
 #endif
@@ -1023,9 +1060,14 @@ void note_cxx_throw(void *thrown, const std::type_info *type) noexcept { log_cxx
 }  // namespace lcs
 
 #if !defined(_WIN32)
-extern "C" void __cxa_throw(void *thrown, void *type, void (*dest)(void *)) {
+#if defined(__APPLE__)
+using CxxThrowType = std::type_info;
+#else
+using CxxThrowType = void;
+#endif
+extern "C" void __cxa_throw(void *thrown, CxxThrowType *type, void (*dest)(void *)) {
     lcs::note_cxx_throw(thrown, static_cast<const std::type_info *>(type));
-    using Throw = void (*)(void *, void *, void (*)(void *));
+    using Throw = void (*)(void *, CxxThrowType *, void (*)(void *));
     static std::atomic<Throw> real{nullptr};
     Throw next = real.load(std::memory_order_acquire);
     if (next == nullptr) {

@@ -438,6 +438,10 @@ void display_window_init() {
     }
     SDL_ShowWindow(g_window);
     SDL_RaiseWindow(g_window);
+#if defined(__APPLE__)
+    // The game uses key states. Text input opens the accent picker on a long press.
+    SDL_StopTextInput();
+#endif
     pump_events();
     apply_window_fullscreen(lcs_render_configuration().display.fullscreen);
     for (int index = 0; index < SDL_NumJoysticks(); ++index) {
