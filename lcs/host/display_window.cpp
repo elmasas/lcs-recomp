@@ -215,7 +215,7 @@ void paint_host_overlay(HDC hdc) noexcept {
         SetTextColor(hdc, RGB(232, 248, 255));
         TextOutA(hdc, 18, 16, label, static_cast<int>(std::strlen(label)));
     }
-    if (host_settings_open()) {
+    if (host_overlay_open()) {
         const HostSettingsView view = host_settings_view();
         const int line = font_h + 8;
         const int panel_w = font_h * 22;
@@ -227,8 +227,8 @@ void paint_host_overlay(HDC hdc) noexcept {
         FillRect(hdc, &panel, background);
         DeleteObject(background);
         SetTextColor(hdc, RGB(180, 200, 230));
-        TextOutA(hdc, origin_x + 12, origin_y + 8, "HOST SETTINGS", 13);
-        TextOutA(hdc, origin_x + 12, origin_y + 8 + line, "F10 CLOSE", 9);
+        TextOutA(hdc, origin_x + 12, origin_y + 8, view.title, static_cast<int>(std::strlen(view.title)));
+        TextOutA(hdc, origin_x + 12, origin_y + 8 + line, view.hint, static_cast<int>(std::strlen(view.hint)));
         for (int row = 0; row < 5; ++row) {
             const int y = origin_y + 8 + line * (2 + row);
             if (row == view.selected) {
