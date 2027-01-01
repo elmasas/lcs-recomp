@@ -15,11 +15,15 @@ enum class HostSettingsKey {
 };
 
 struct HostSettingsView {
+    const char *title{"HOST SETTINGS"};
+    const char *hint{"F10 CLOSE"};
     int selected{0};
     char rows[5][48]{};
     bool resolution_pending{false};
 };
 
+void set_save_overlay(const HostSettingsView *view) noexcept;
+[[nodiscard]] bool host_overlay_open() noexcept;
 [[nodiscard]] bool host_settings_open() noexcept;
 bool host_settings_handle(HostSettingsKey key) noexcept;
 void host_settings_note_fullscreen(bool enabled) noexcept;

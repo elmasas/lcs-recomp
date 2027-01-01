@@ -277,7 +277,7 @@ void paint_fps(SDL_Renderer *renderer) noexcept {
 }
 
 void paint_host_settings(SDL_Renderer *renderer) noexcept {
-    if (!host_settings_open() || renderer == nullptr) return;
+    if (!host_overlay_open() || renderer == nullptr) return;
     int output_w = 960;
     int output_h = 544;
     SDL_GetRendererOutputSize(renderer, &output_w, &output_h);
@@ -291,8 +291,8 @@ void paint_host_settings(SDL_Renderer *renderer) noexcept {
     SDL_SetRenderDrawColor(renderer, 8, 12, 28, 230);
     fill_rect(renderer, origin_x, origin_y, panel_w, panel_h);
     SDL_SetRenderDrawColor(renderer, 180, 200, 230, 255);
-    draw_text(renderer, origin_x + 8 * scale, origin_y + 6 * scale, scale, "HOST SETTINGS");
-    draw_text(renderer, origin_x + 8 * scale, origin_y + 16 * scale, scale, "F10 CLOSE");
+    draw_text(renderer, origin_x + 8 * scale, origin_y + 6 * scale, scale, view.title);
+    draw_text(renderer, origin_x + 8 * scale, origin_y + 16 * scale, scale, view.hint);
     for (int row = 0; row < 5; ++row) {
         const int y = origin_y + (28 + row * 12) * scale;
         if (row == view.selected) {
@@ -486,7 +486,7 @@ void display_window_pump() {
     std::lock_guard<std::mutex> guard(g_sdl_mutex);
     present_pending_frame();
     pump_events();
-    if (host_settings_open() && g_renderer != nullptr && g_texture != nullptr && g_pending_frame.empty())
+    if (host_overlay_open() && g_renderer != nullptr && g_texture != nullptr && g_pending_frame.empty())
         present_game_texture(g_texture_width, g_texture_height);
 }
 

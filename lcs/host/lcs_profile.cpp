@@ -10,10 +10,13 @@
 #include "lcs_audio_output.hpp"
 #include "lcs_fps_overlay.hpp"
 #include "lcs_frame_limit.hpp"
+#include "lcs_display_menu.hpp"
+#include "lcs_key_bindings.hpp"
 #include "lcs_lang.hpp"
 #include "lcs_menu.hpp"
 #include "lcs_perf_log.hpp"
 #include "lcs_render_config.hpp"
+#include "lcs_region.hpp"
 #include "lcs_stress_test.hpp"
 #include "lcs_world_detail.hpp"
 
@@ -30,12 +33,14 @@
 #include <mutex>
 #include <thread>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -754,12 +759,33 @@ enum class UtilityStatus : std::uint32_t {
     Finished = 4u,
 };
 
+struct SaveSlot {
+    std::string name;
+    std::filesystem::file_time_type modified;
+};
+
+enum class SlotOperation { Save, Load, Delete };
+
 struct SavedataUtilityState {
     UtilityStatus status{UtilityStatus::None};
     std::uint32_t parameter_address{};
     bool operation_complete{};
+    bool picker_initialized{};
+    bool picker_active{};
+    bool confirming{};
+    SlotOperation operation{SlotOperation::Save};
+    bool failed{};
+    bool saved{};
+    bool input_ready{};
+    std::uint32_t buttons{};
+    std::size_t selected{};
+    std::string game;
+    std::string filename;
+    std::string saved_name;
+    std::vector<SaveSlot> slots;
 };
 SavedataUtilityState savedata_utility{};
+std::string savedata_game_name;
 
 constexpr std::uint32_t kUtilityCommonResultOffset = 0x1Cu;
 constexpr std::uint32_t kSavedataModeOffset = 0x30u;
@@ -806,41 +832,77 @@ std::filesystem::path savedata_directory(const psprecomp::Runtime &runtime, std:
     return savedata_root(runtime) / (game + save);
 }
 
+std::vector<SaveSlot> savedata_slots(const std::filesystem::path &root,
+                                     const std::string &game, const std::string &filename) {
+    std::vector<SaveSlot> slots;
+    if (game.empty()) return slots;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(root, error), end; it != end && !error; it.increment(error)) {
+        const auto directory = it->path().filename().string();
+        if (!directory.starts_with(game)) continue;
+        const auto name = directory.substr(game.size());
+        if (name.empty() || name.size() > 19 || safe_savedata_component(name) != name) continue;
+        std::error_code entry_error;
+        const auto data = it->path() / filename;
+        if (!std::filesystem::is_regular_file(data, entry_error)) continue;
+        const auto modified = std::filesystem::last_write_time(data, entry_error);
+        if (!entry_error) slots.push_back({name, modified});
+    }
+    std::sort(slots.begin(), slots.end(), [](const SaveSlot &a, const SaveSlot &b) {
+        return a.modified == b.modified ? a.name < b.name : a.modified > b.modified;
+    });
+    return slots;
+}
+
 bool write_guest_file(psprecomp::Runtime &runtime, const std::filesystem::path &path,
                       std::uint32_t buffer, std::uint32_t size) {
     if (size == 0u) return true;
     if (buffer == 0u || !runtime.memory().contains(buffer, size)) return false;
     if (stress_test_enabled()) { stress_test_note_blocked_write(); return false; }
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error) return false;
+    auto temporary = path;
+    static std::atomic_uint64_t sequence{};
+    temporary += ".lcs-tmp-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+        std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     if (!output) return false;
     std::vector<std::uint8_t> data(size);
     for (std::uint32_t index = 0u; index < size; ++index)
         data[index] = runtime.memory().load8(buffer + index);
     output.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
-    return output.good();
+    output.close();
+    if (output) {
+        std::filesystem::rename(temporary, path, error);
+        if (!error) return true;
+    }
+    std::filesystem::remove(temporary, error);
+    return false;
 }
 
 bool write_savedata_auxiliary(psprecomp::Runtime &runtime, std::uint32_t parameter_address,
-                              std::uint32_t descriptor_offset, const char *filename) {
+                              std::uint32_t descriptor_offset, const std::filesystem::path &path) {
     const std::uint32_t descriptor = parameter_address + descriptor_offset;
     const std::uint32_t buffer = runtime.memory().load32(descriptor);
     const std::uint32_t buffer_size = runtime.memory().load32(descriptor + 4u);
     const std::uint32_t actual_size = runtime.memory().load32(descriptor + 8u);
     if (buffer == 0u || actual_size == 0u) return true;
     if (actual_size > buffer_size) return false;
-    return write_guest_file(runtime, savedata_directory(runtime, parameter_address) / filename, buffer, actual_size);
+    return write_guest_file(runtime, path, buffer, actual_size);
 }
 
 std::uint32_t load_savedata_file(psprecomp::Runtime &runtime, std::uint32_t parameter_address,
                                  const std::filesystem::path &path, bool raw_mode) {
-    if (!std::filesystem::is_regular_file(path)) {
+    std::error_code file_error;
+    if (!std::filesystem::is_regular_file(path, file_error)) {
         return raw_mode ? 0x80110329u : 0x80110307u;
     }
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) return raw_mode ? 0x80110329u : 0x80110305u;
     const auto end = input.tellg();
-    if (end < 0) return 0x80110305u;
+    if (end < 0 || (!raw_mode && end == 0)) return 0x80110305u;
     const auto file_size = static_cast<std::uint64_t>(end);
     const std::uint32_t destination = runtime.memory().load32(parameter_address + kSavedataDataBufferOffset);
     const std::uint32_t capacity = runtime.memory().load32(parameter_address + kSavedataDataBufferSizeOffset);
@@ -862,18 +924,19 @@ std::uint32_t save_savedata_file(psprecomp::Runtime &runtime, std::uint32_t para
     const std::uint32_t source = runtime.memory().load32(parameter_address + kSavedataDataBufferOffset);
     const std::uint32_t capacity = runtime.memory().load32(parameter_address + kSavedataDataBufferSizeOffset);
     const std::uint32_t size = runtime.memory().load32(parameter_address + kSavedataDataSizeOffset);
-    if (size > capacity || (size != 0u && (source == 0u || !runtime.memory().contains(source, size)))) {
+    if ((!raw_mode && size == 0u) || size > capacity ||
+        (size != 0u && (source == 0u || !runtime.memory().contains(source, size)))) {
         return raw_mode ? 0x80110328u : 0x80110388u;
     }
-    if (!write_guest_file(runtime, path, source, size)) return raw_mode ? 0x80110329u : 0x80110385u;
     if (!raw_mode) {
-        if (!write_savedata_auxiliary(runtime, parameter_address, kSavedataIcon0Offset, "ICON0.PNG") ||
-            !write_savedata_auxiliary(runtime, parameter_address, kSavedataIcon1Offset, "ICON1.PMF") ||
-            !write_savedata_auxiliary(runtime, parameter_address, kSavedataPic1Offset, "PIC1.PNG") ||
-            !write_savedata_auxiliary(runtime, parameter_address, kSavedataSnd0Offset, "SND0.AT3")) {
+        if (!write_savedata_auxiliary(runtime, parameter_address, kSavedataIcon0Offset, path.parent_path() / "ICON0.PNG") ||
+            !write_savedata_auxiliary(runtime, parameter_address, kSavedataIcon1Offset, path.parent_path() / "ICON1.PMF") ||
+            !write_savedata_auxiliary(runtime, parameter_address, kSavedataPic1Offset, path.parent_path() / "PIC1.PNG") ||
+            !write_savedata_auxiliary(runtime, parameter_address, kSavedataSnd0Offset, path.parent_path() / "SND0.AT3")) {
             return 0x80110385u;
         }
     }
+    if (!write_guest_file(runtime, path, source, size)) return raw_mode ? 0x80110329u : 0x80110385u;
     return 0u;
 }
 
@@ -994,9 +1057,16 @@ std::uint32_t execute_savedata_operation(psprecomp::Runtime &runtime, std::uint3
     const auto directory = savedata_directory(runtime, parameter_address);
     const auto data_path = directory / file_name;
     switch (mode) {
-    case 0u: // AUTOLOAD
+    case 0u: { // AUTOLOAD
+        const auto game = safe_savedata_component(read_fixed_string(
+            runtime.memory(), parameter_address + kSavedataGameNameOffset, 13u));
+        const auto slots = savedata_slots(savedata_root(runtime), game, file_name);
+        const auto latest = slots.empty() ? data_path :
+            savedata_root(runtime) / (game + slots.front().name) / file_name;
+        return load_savedata_file(runtime, parameter_address, latest, false);
+    }
     case 2u: // LOAD
-    case 4u: // LISTLOAD (selected saveName is already supplied by the game)
+    case 4u: // LISTLOAD, when the stress runner cannot interact with a dialog
         return load_savedata_file(runtime, parameter_address, data_path, false);
     case 1u: // AUTOSAVE
     case 3u: // SAVE
@@ -1030,6 +1100,150 @@ std::uint32_t execute_savedata_operation(psprecomp::Runtime &runtime, std::uint3
         return 0x80110300u;
     }
 }
+
+void update_slot_overlay() {
+    const auto &picker = savedata_utility;
+    HostSettingsView view{};
+    const bool saving = picker.operation == SlotOperation::Save;
+    const bool deleting = picker.operation == SlotOperation::Delete;
+    view.title = saving ? "SAVE GAME" : deleting ? "DELETE SAVE DATA" : "LOAD GAME";
+    view.hint = "CROSS SELECT   CIRCLE BACK";
+    if (picker.saved) {
+        view.hint = "CROSS CONTINUE";
+        std::snprintf(view.rows[0], sizeof(view.rows[0]), "SAVED TO %s", picker.saved_name.c_str());
+    } else if (picker.confirming) {
+        view.hint = "CROSS CONFIRM   CIRCLE BACK";
+        std::snprintf(view.rows[0], sizeof(view.rows[0]), deleting ? "DELETE %s?" : "OVERWRITE %s?",
+                      picker.slots[saving ? picker.selected - 1 : picker.selected].name.c_str());
+    } else {
+        if (picker.failed)
+            view.title = saving ? "SAVE FAILED - TRY AGAIN" :
+                deleting ? "DELETE FAILED - TRY AGAIN" : "LOAD FAILED - CHOOSE A SAVE";
+        const std::size_t first = picker.selected < 5 ? 0 : picker.selected - 4;
+        view.selected = static_cast<int>(picker.selected - first);
+        for (std::size_t row = 0; row < 5 && first + row < picker.slots.size() + (saving ? 1u : 0u); ++row) {
+            const auto index = first + row;
+            if (saving && index == 0) {
+                std::snprintf(view.rows[row], sizeof(view.rows[row]), "NEW SAVE");
+                continue;
+            }
+            const auto slot_index = saving ? index - 1 : index;
+            const auto &slot = picker.slots[slot_index];
+            const auto time = std::chrono::system_clock::to_time_t(
+                std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                    slot.modified - std::filesystem::file_time_type::clock::now() +
+                    std::chrono::system_clock::now()));
+            std::tm local{};
+#ifdef _WIN32
+            localtime_s(&local, &time);
+#else
+            localtime_r(&time, &local);
+#endif
+            char date[20]{};
+            std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local);
+            std::snprintf(view.rows[row], sizeof(view.rows[row]), "%.12s %s%s",
+                          slot.name.c_str(), date, slot_index == 0 ? " LATEST" : "");
+        }
+    }
+    set_save_overlay(&view);
+}
+
+std::optional<std::uint32_t> update_slot_picker(psprecomp::Runtime &runtime) {
+    auto &picker = savedata_utility;
+    const auto parameter = picker.parameter_address;
+    const auto mode = runtime.memory().load32(parameter + kSavedataModeOffset);
+    const bool saving = mode == 5u;
+    const bool deleting = mode == 6u || mode == 7u;
+    if (stress_test_enabled() || (!saving && !deleting && mode != 4u && mode != 0u))
+        return execute_savedata_operation(runtime, parameter);
+
+    const bool opening = !picker.picker_initialized;
+    if (opening) {
+        picker.picker_initialized = true;
+        picker.game = safe_savedata_component(read_fixed_string(
+            runtime.memory(), parameter + kSavedataGameNameOffset, 13u));
+        // LISTALLDELETE arrives with an empty game name. Scope it to the
+        // game whose saves are being managed by this runtime.
+        if (deleting && picker.game.empty()) {
+            picker.game = savedata_game_name;
+            if (picker.game.empty())
+                picker.game = safe_savedata_component(detect_region(runtime.game_root()).disc_id);
+            if (picker.game.empty()) picker.game = kPrimaryDiscId;
+        } else if (!picker.game.empty()) {
+            savedata_game_name = picker.game;
+        }
+        picker.filename = safe_savedata_component(read_fixed_string(
+            runtime.memory(), parameter + kSavedataFileNameOffset, 13u));
+        if (picker.filename.empty()) picker.filename = "DATA.BIN";
+        picker.operation = saving ? SlotOperation::Save : deleting ? SlotOperation::Delete : SlotOperation::Load;
+        picker.slots = savedata_slots(savedata_root(runtime), picker.game, picker.filename);
+        if (mode == 0u) {
+            const auto result = execute_savedata_operation(runtime, parameter);
+            if (result == 0u || picker.slots.empty()) return result;
+            picker.failed = true;
+        } else if (!saving && picker.slots.empty()) {
+            return deleting ? 0x80110347u : 0x80110307u;
+        }
+        picker.picker_active = true;
+    }
+
+    const auto buttons = display_window_input().buttons;
+    const auto pressed = picker.input_ready ? buttons & ~picker.buttons : 0u;
+    picker.buttons = buttons;
+    if (buttons == 0u) picker.input_ready = true;
+    if (pressed == 0u && !opening) return std::nullopt;
+
+    if (picker.saved) {
+        if (pressed & (kPspCross | kPspCircle)) return 0u;
+    } else if (pressed & (kPspCircle | kPspStart)) {
+        if (!picker.confirming) return 1u;
+        picker.confirming = false;
+    } else if (pressed & kPspCross) {
+        const bool creating = saving && picker.selected == 0;
+        if ((deleting || (saving && !creating)) && !picker.confirming) {
+            picker.confirming = true;
+        } else if (!saving) {
+            const auto directory = savedata_root(runtime) / (picker.game + picker.slots[picker.selected].name);
+            if (deleting) {
+                std::error_code error;
+                if (std::filesystem::remove_all(directory, error) != 0u && !error) return 0u;
+            } else if (load_savedata_file(runtime, parameter, directory / picker.filename, false) == 0u) {
+                return 0u;
+            }
+            picker.failed = true;
+            picker.confirming = false;
+        } else {
+            auto name = creating ? std::string{} : picker.slots[picker.selected - 1].name;
+            const auto root = savedata_root(runtime);
+            std::error_code error;
+            if (creating) {
+                std::filesystem::create_directories(root, error);
+                for (std::size_t index = 0; !error; ++index) {
+                    name = "S" + std::to_string(index);
+                    if (std::filesystem::create_directory(root / (picker.game + name), error)) break;
+                }
+            }
+
+            const auto directory = root / (picker.game + name);
+            picker.failed = bool(error) ||
+                save_savedata_file(runtime, parameter, directory / picker.filename, false) != 0u;
+            if (creating && picker.failed && !error) std::filesystem::remove_all(directory, error);
+            picker.confirming = false;
+            if (!picker.failed) {
+                picker.saved_name = std::move(name);
+                picker.saved = true;
+            }
+        }
+    } else if (!picker.confirming) {
+        if ((pressed & kPspUp) && picker.selected > 0) --picker.selected;
+        const auto count = picker.slots.size() + (saving ? 1u : 0u);
+        if ((pressed & kPspDown) && picker.selected + 1 < count) ++picker.selected;
+    }
+
+    update_slot_overlay();
+    return std::nullopt;
+}
+
 
 struct ControllerState {
     std::uint32_t sampling_cycle{};
@@ -1989,6 +2203,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     umd_callback_notified = false;
     general_purpose_io = 0u;
     savedata_utility = SavedataUtilityState{};
+    savedata_game_name.clear();
+    set_save_overlay(nullptr);
     ge_worker_stop();
     pending_ge_callbacks.clear();
     mpeg_contexts.clear();
@@ -3268,8 +3484,9 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 ctx.set_gpr(2, 0x80000103u);
                 return;
             }
-            const HostInputState host = stress_test_enabled()
+            HostInputState host = stress_test_enabled()
                 ? stress_test_input(rt, {}) : display_window_input();
+            if (savedata_utility.picker_active) host = {};
             const std::uint32_t buttons = host.buttons;
             if (perf::g_enabled) note_player_for_metrics(rt);
             for (std::uint32_t index = 0u; index < count; ++index) {
@@ -3521,7 +3738,9 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 ctx.set_gpr(2, 0x80110004u);
                 return;
             }
-            savedata_utility = SavedataUtilityState{UtilityStatus::Init, parameter, false};
+            savedata_utility = SavedataUtilityState{};
+            savedata_utility.status = UtilityStatus::Init;
+            savedata_utility.parameter_address = parameter;
             rt.memory().store32(parameter + kUtilityCommonResultOffset, 0u);
             set_success(ctx);
         });
@@ -3534,10 +3753,12 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             if (savedata_utility.status == UtilityStatus::Init) {
                 savedata_utility.status = UtilityStatus::Visible;
             } else if (savedata_utility.status == UtilityStatus::Visible && !savedata_utility.operation_complete) {
-                const std::uint32_t result = execute_savedata_operation(rt, savedata_utility.parameter_address);
-                rt.memory().store32(savedata_utility.parameter_address + kUtilityCommonResultOffset, result);
-                savedata_utility.operation_complete = true;
-                savedata_utility.status = UtilityStatus::Quit;
+                if (const auto result = update_slot_picker(rt)) {
+                    set_save_overlay(nullptr);
+                    rt.memory().store32(savedata_utility.parameter_address + kUtilityCommonResultOffset, *result);
+                    savedata_utility.operation_complete = true;
+                    savedata_utility.status = UtilityStatus::Quit;
+                }
             }
             set_success(ctx);
         });

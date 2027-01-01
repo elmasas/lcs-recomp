@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 
 namespace lcs {
@@ -236,6 +237,22 @@ void change_selected(int direction) noexcept {
 
 }  // namespace
 
+namespace {
+std::mutex save_overlay_mutex;
+HostSettingsView save_overlay{};
+bool save_overlay_open = false;
+}
+
+void set_save_overlay(const HostSettingsView *view) noexcept {
+    const std::lock_guard lock(save_overlay_mutex);
+    save_overlay_open = view != nullptr;
+    if (view) save_overlay = *view;
+}
+
+bool host_overlay_open() noexcept {
+    const std::lock_guard lock(save_overlay_mutex);
+    return save_overlay_open || g_open;
+}
 bool host_settings_open() noexcept { return g_open; }
 
 void host_settings_note_fullscreen(bool enabled) noexcept {
@@ -279,7 +296,7 @@ Win32HostKeyDecision classify_win32_host_key(std::uint32_t message, std::uint32_
 
 Dx12FramePresentDecision decide_dx12_frame_present(bool direct_presentation_possible) noexcept {
     Dx12FramePresentDecision decision{};
-    decision.composite_settings = host_settings_open();
+    decision.composite_settings = host_overlay_open();
     if (decision.composite_settings) decision.settings = host_settings_view();
     decision.composite_fps = lcs_render_configuration().display.show_fps;
     decision.present_directly = direct_presentation_possible;
@@ -365,8 +382,8 @@ void rasterize_settings_overlay(const HostSettingsView &view, std::uint8_t *rgba
     const int line = 12 * scale;
     overlay_fill(rgba, width, height, 0, 0, static_cast<int>(width), static_cast<int>(height),
                  8u, 12u, 28u, 230u);
-    overlay_text(rgba, width, height, 8 * scale, 6 * scale, scale, "HOST SETTINGS", 180u, 200u, 230u);
-    overlay_text(rgba, width, height, 8 * scale, 6 * scale + line, scale, "F10 CLOSE", 180u, 200u, 230u);
+    overlay_text(rgba, width, height, 8 * scale, 6 * scale, scale, view.title, 180u, 200u, 230u);
+    overlay_text(rgba, width, height, 8 * scale, 6 * scale + line, scale, view.hint, 180u, 200u, 230u);
     for (int row = 0; row < 5; ++row) {
         const int y = 6 * scale + line * (2 + row);
         if (row == view.selected)
@@ -395,6 +412,10 @@ void rasterize_fps_overlay(std::uint8_t *rgba, std::uint32_t width,
 }
 
 HostSettingsView host_settings_view() noexcept {
+    {
+        const std::lock_guard lock(save_overlay_mutex);
+        if (save_overlay_open) return save_overlay;
+    }
     remember_applied_resolution();
     HostSettingsView view{};
     view.selected = g_selected;
